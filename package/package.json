@@ -77,6 +77,11 @@
 			"require": "./dist/libraries/backend/better-auth.js",
 			"import": "./dist/libraries/backend/better-auth.mjs"
 		},
+		"./better-auth/client": {
+			"types": "./dist/libraries/backend/better-auth-client.d.ts",
+			"require": "./dist/libraries/backend/better-auth-client.js",
+			"import": "./dist/libraries/backend/better-auth-client.mjs"
+		},
 		"./convex": {
 			"types": "./dist/libraries/backend/convex.d.ts",
 			"require": "./dist/libraries/backend/convex.js",

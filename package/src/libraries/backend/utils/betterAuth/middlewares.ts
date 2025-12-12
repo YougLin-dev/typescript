@@ -1,6 +1,9 @@
 import { getSessionFromCtx } from "better-auth/api";
+import type { AuthContext, EndpointContext, GenericEndpointContext } from "better-auth";
 import type { Organization } from "better-auth/plugins";
+import type { EndpointOptions } from "better-call";
 import type { AutumnOptions } from "./types";
+import type { OrganizationWithOwnerEmail, Session } from "./types";
 
 export const scopeContainsOrg = ({ options }: { options?: AutumnOptions }) => {
   return (
@@ -9,10 +12,72 @@ export const scopeContainsOrg = ({ options }: { options?: AutumnOptions }) => {
   );
 };
 
+type AdapterWhereClause = {
+  field: string;
+  value: unknown;
+};
+
+type AdapterFindArgs = {
+  model: string;
+  where: AdapterWhereClause[];
+};
+
+type AdapterLike = {
+  findOne(args: AdapterFindArgs): Promise<unknown | null>;
+  findMany(args: AdapterFindArgs): Promise<unknown[]>;
+};
+
+type OrgOptionsLike = {
+  creatorRole?: string;
+};
+
+type ContextWithAdapter = AuthContext & {
+  adapter: AdapterLike;
+  orgOptions?: OrgOptionsLike;
+};
+
+type AutumnEndpointContext = EndpointContext<string, EndpointOptions, ContextWithAdapter>;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
+const readString = (value: unknown): string | null =>
+  typeof value === "string" ? value : null;
+
+const parseMember = (
+  value: unknown
+): { userId: string; role: string } | null => {
+  if (!isRecord(value)) return null;
+  const userId = readString(value.userId);
+  const role = readString(value.role);
+  if (!userId || !role) return null;
+  return { userId, role };
+};
+
+const parseUserEmail = (value: unknown): string | null => {
+  if (!isRecord(value)) return null;
+  const email = value.email;
+  if (email === null) return null;
+  return readString(email);
+};
+
+const parseOrganization = (value: unknown): Organization | null => {
+  if (!isRecord(value)) return null;
+  const id = readString(value.id);
+  if (!id) return null;
+  return value as Organization;
+};
+
+export type OrganizationContext = {
+  activeOrganizationId: string | null;
+  activeOrganization: Organization | null;
+  activeOrganizationEmail: string | null;
+};
+
 export async function getOrganizationContext(
-  ctx: any,
+  ctx: AutumnEndpointContext,
   options?: AutumnOptions
-) {
+): Promise<OrganizationContext> {
   if (!scopeContainsOrg({ options }) && !options?.identify) {
     return {
       activeOrganizationId: null,
@@ -22,10 +87,12 @@ export async function getOrganizationContext(
   }
 
   try {
-    const session = await getSessionFromCtx(ctx as any);
-    const orgId = session?.session.activeOrganizationId;
+    const session = (await getSessionFromCtx(
+      ctx as unknown as GenericEndpointContext
+    )) as Session;
+    const orgId = session?.session?.activeOrganizationId ?? null;
 
-    if (orgId && session) {
+    if (orgId && session?.user?.id) {
       // Check if user is a member of the organization
       const [member, organization] = await Promise.all([
         ctx.context.adapter.findOne({
@@ -43,7 +110,8 @@ export async function getOrganizationContext(
 
       // console.log("[org context] member: ", member);
 
-      if (!member) {
+      const parsedMember = parseMember(member);
+      if (!parsedMember) {
         return {
           activeOrganizationId: null,
           activeOrganization: null,
@@ -53,35 +121,39 @@ export async function getOrganizationContext(
 
       const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
       let ownerUserId =
-        (member as any).role === creatorRole ? (member as any).userId : null;
+        parsedMember.role === creatorRole ? parsedMember.userId : null;
       let owner = null;
-      if ((member as any).role !== creatorRole) {
-        const ownerMembers = await ctx.context.adapter.findMany({
+      if (parsedMember.role !== creatorRole) {
+        const ownerMembers: unknown[] = await ctx.context.adapter.findMany({
           model: "member",
           where: [
             { field: "organizationId", value: orgId },
             { field: "role", value: creatorRole },
           ],
         });
-        ownerUserId =
-          ownerMembers.length > 0 ? (ownerMembers[0] as any).userId : null;
+        const firstOwnerMember = ownerMembers
+          .map(parseMember)
+          .find((m): m is { userId: string; role: string } => m !== null);
+        ownerUserId = firstOwnerMember?.userId ?? null;
       }
 
       if (ownerUserId) {
-        const ownerUser = await ctx.context.adapter.findOne({
+        owner = await ctx.context.adapter.findOne({
           model: "user",
           where: [{ field: "id", value: ownerUserId }],
         });
-        owner = ownerUser;
       }
 
       // console.log("[org context] organization: ", organization);
       // console.log("[org context] ownerEmail: ", (owner as any)?.email);
 
+      const parsedOrganization = parseOrganization(organization);
+      const ownerEmail = parseUserEmail(owner);
+
       return {
         activeOrganizationId: orgId,
-        activeOrganization: organization,
-        activeOrganizationEmail: (owner as any)?.email,
+        activeOrganization: parsedOrganization,
+        activeOrganizationEmail: ownerEmail,
       };
     }
 
@@ -106,18 +178,19 @@ export async function getIdentityContext({
   options,
   session,
 }: {
-  orgContext: any;
+  orgContext: OrganizationContext;
   options?: AutumnOptions;
-  session?: any;
+  session: Session;
 }) {
   if (!options?.identify) return null;
 
-  const orgData = orgContext.activeOrganization?.id
-    ? ({
-        ...orgContext.activeOrganization,
-        ownerEmail: orgContext.activeOrganizationEmail as string | null,
-      } as Organization & { ownerEmail: string | null })
-    : null;
+  const orgData: OrganizationWithOwnerEmail | null =
+    orgContext.activeOrganization?.id
+      ? ({
+          ...orgContext.activeOrganization,
+          ownerEmail: orgContext.activeOrganizationEmail,
+        } satisfies OrganizationWithOwnerEmail)
+      : null;
 
   try {
     const identity = await options.identify({
